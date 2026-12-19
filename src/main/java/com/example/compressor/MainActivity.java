@@ -28,6 +28,7 @@ public class MainActivity extends Activity {
     private TextView info;
     private Button pick, start, trim;
     private EditText times;
+    private CheckBox web;
     private VideoView preview;
     private MediaPlayer player;
     private SeekBar bar;
@@ -53,6 +54,9 @@ public class MainActivity extends Activity {
         start = new Button(this);
         start.setText("Compress");
         start.setEnabled(false);
+        web = new CheckBox(this);
+        web.setText("Web optimized (fast start)");
+        web.setChecked(true);
         times = new EditText(this);
         times.setHint("Trim: je ongsho rakhben\n00:10-05:00\n20:00-32:30");
         times.setMinLines(3);
@@ -82,7 +86,7 @@ public class MainActivity extends Activity {
                 }));
         box.addView(pick);
         box.addView(preview, new LinearLayout.LayoutParams(-1, (int) (220 * getResources().getDisplayMetrics().density)));
-        for (View v : new View[]{clock, bar, jump, marks, info, times, trim, spinner, start}) box.addView(v);
+        for (View v : new View[]{clock, bar, jump, marks, info, times, trim, spinner, web, start}) box.addView(v);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(box);
         setContentView(scroll);
@@ -185,6 +189,7 @@ public class MainActivity extends Activity {
     private void save(File temp) {
         transformer = null;
         info.setText("Save hocche...");
+        boolean fast = web.isChecked();
         new Thread(() -> {
             String message;
             try {
@@ -194,7 +199,8 @@ public class MainActivity extends Activity {
                 values.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Compressor");
                 Uri out = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
                 try (OutputStream stream = getContentResolver().openOutputStream(out)) {
-                    Files.copy(temp.toPath(), stream);
+                    if (fast) faststart(temp, stream);
+                    else Files.copy(temp.toPath(), stream);
                 }
                 message = "Done: " + temp.length() / 1_000_000 + " MB\nMovies/Compressor folder e ache";
                 temp.delete();
@@ -346,5 +352,83 @@ public class MainActivity extends Activity {
         LinearLayout line = new LinearLayout(this);
         for (Button b : buttons) line.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
         return line;
+    }
+
+    // moov atom ke file-er shurute ane, tai download hote hote play kora jay
+    private void faststart(File file, OutputStream out) throws IOException {
+        try (RandomAccessFile r = new RandomAccessFile(file, "r")) {
+            long len = r.length(), pos = 0;
+            long ftypPos = -1, ftypSize = 0, moovPos = -1, moovSize = 0, mdatPos = -1;
+            while (pos + 8 <= len) {
+                r.seek(pos);
+                long size = r.readInt() & 0xFFFFFFFFL;
+                byte[] t = new byte[4];
+                r.readFully(t);
+                String type = new String(t, "ISO-8859-1");
+                if (size == 1) size = r.readLong();
+                else if (size == 0) size = len - pos;
+                if (size < 8) break;
+                if (type.equals("ftyp") && ftypPos < 0) { ftypPos = pos; ftypSize = size; }
+                if (type.equals("moov") && moovPos < 0) { moovPos = pos; moovSize = size; }
+                if (type.equals("mdat") && mdatPos < 0) mdatPos = pos;
+                pos += size;
+            }
+            if (ftypPos != 0 || moovPos < 0 || mdatPos < 0 || moovPos < mdatPos || moovSize > 100_000_000) {
+                copyRange(r, 0, len, out);
+                return;
+            }
+            byte[] moov = new byte[(int) moovSize];
+            r.seek(moovPos);
+            r.readFully(moov);
+            patchOffsets(moov, 8, moov.length, moovSize);
+            copyRange(r, 0, ftypSize, out);
+            out.write(moov);
+            copyRange(r, ftypSize, moovPos, out);
+            copyRange(r, moovPos + moovSize, len, out);
+        }
+    }
+
+    private void copyRange(RandomAccessFile r, long from, long to, OutputStream out) throws IOException {
+        byte[] buf = new byte[1 << 20];
+        r.seek(from);
+        for (long left = to - from; left > 0; ) {
+            int n = r.read(buf, 0, (int) Math.min(buf.length, left));
+            if (n < 0) break;
+            out.write(buf, 0, n);
+            left -= n;
+        }
+    }
+
+    private void patchOffsets(byte[] b, int start, int end, long delta) {
+        int p = start;
+        while (p + 8 <= end) {
+            long size = readInt(b, p);
+            String type = new String(b, p + 4, 4, java.nio.charset.StandardCharsets.ISO_8859_1);
+            if (size < 8 || p + size > end) break;
+            if (type.equals("trak") || type.equals("mdia") || type.equals("minf") || type.equals("stbl")) {
+                patchOffsets(b, p + 8, (int) (p + size), delta);
+            } else if (type.equals("stco")) {
+                int count = (int) readInt(b, p + 12);
+                for (int i = 0; i < count; i++) {
+                    int o = p + 16 + 4 * i;
+                    writeLong(b, o, readInt(b, o) + delta, 4);
+                }
+            } else if (type.equals("co64")) {
+                int count = (int) readInt(b, p + 12);
+                for (int i = 0; i < count; i++) {
+                    int o = p + 16 + 8 * i;
+                    writeLong(b, o, ((readInt(b, o) << 32) | readInt(b, o + 4)) + delta, 8);
+                }
+            }
+            p += size;
+        }
+    }
+
+    private long readInt(byte[] b, int o) {
+        return ((b[o] & 255L) << 24) | ((b[o + 1] & 255L) << 16) | ((b[o + 2] & 255L) << 8) | (b[o + 3] & 255L);
+    }
+
+    private void writeLong(byte[] b, int o, long v, int bytes) {
+        for (int i = bytes - 1; i >= 0; i--) { b[o + i] = (byte) v; v >>= 8; }
     }
 }
